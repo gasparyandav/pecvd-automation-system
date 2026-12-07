@@ -6,6 +6,7 @@ from desktop.core.zone_recipe import (
     StartMode,
     HoldEndMode,
 )
+from desktop.core.event_manager import EventManager
 from desktop.communication.simulator import TemperatureSimulator
 
 
@@ -21,14 +22,21 @@ class SequenceEngine:
 
     def __init__(self, simulator: TemperatureSimulator):
         self.simulator = simulator
+        self.event_manager = EventManager()
+
         self.recipes = {}
         self.phases = {}
         self.manual_hold_completed = set()
+
+        self.event_ids = {}
 
     def load_recipes(self, recipes: list[ZoneRecipe]):
         self.recipes = {}
         self.phases = {}
         self.manual_hold_completed = set()
+        self.event_ids = {}
+
+        self.event_manager.reset()
 
         for recipe in recipes:
             if recipe.zone_id in self.recipes:
@@ -58,6 +66,39 @@ class SequenceEngine:
 
         self.phases[zone_id] = ZonePhase.HEATING
 
+    def _register_hold_end_event(self, zone_id: int):
+        recipe = self.recipes[zone_id]
+        condition = recipe.hold_end_condition
+
+        if condition.mode == HoldEndMode.MANUAL:
+            return
+
+        if condition.mode == HoldEndMode.SAME_ZONE_REACHES_TEMPERATURE:
+            source_zone = zone_id
+
+        elif condition.mode == HoldEndMode.OTHER_ZONE_REACHES_TEMPERATURE:
+            source_zone = condition.source_zone
+
+        else:
+            return
+
+        event_id = f"zone_{zone_id}_hold_end"
+
+        current_temperature = (
+            self.simulator.read_snapshot()["zones"][source_zone][
+                "current_temperature"
+            ]
+        )
+
+        self.event_manager.register_temperature_event(
+            event_id=event_id,
+            zone_id=source_zone,
+            threshold=condition.temperature,
+            initial_temperature=current_temperature,
+        )
+
+        self.event_ids[zone_id] = event_id
+
     def complete_hold_manually(self, zone_id: int):
         if self.phases.get(zone_id) != ZonePhase.INITIAL_HOLD:
             raise RuntimeError(
@@ -75,6 +116,9 @@ class SequenceEngine:
             zone_id: data["current_temperature"]
             for zone_id, data in snapshot["zones"].items()
         }
+
+        # Update registered temperature events.
+        self.event_manager.update(temperatures)
 
         for zone_id, recipe in self.recipes.items():
             phase = self.phases[zone_id]
@@ -107,15 +151,12 @@ class SequenceEngine:
 
                     self.phases[zone_id] = ZonePhase.INITIAL_HOLD
 
-                    # Hold-end conditions are checked only
-                    # on subsequent ticks after entering hold.
+                    # Start monitoring the hold-end condition
+                    # only after Initial Hold begins.
+                    self._register_hold_end_event(zone_id)
 
             elif phase == ZonePhase.INITIAL_HOLD:
-                if self._hold_end_condition_met(
-                    zone_id,
-                    recipe,
-                    temperatures,
-                ):
+                if self._hold_end_condition_met(zone_id, recipe):
                     self.simulator.stop_zone(zone_id)
                     self.phases[zone_id] = ZonePhase.COMPLETED
 
@@ -139,29 +180,18 @@ class SequenceEngine:
 
         return False
 
-    def _hold_end_condition_met(
-        self,
-        zone_id,
-        recipe,
-        temperatures,
-    ):
+    def _hold_end_condition_met(self, zone_id, recipe):
         condition = recipe.hold_end_condition
 
         if condition.mode == HoldEndMode.MANUAL:
             return zone_id in self.manual_hold_completed
 
-        if condition.mode == HoldEndMode.SAME_ZONE_REACHES_TEMPERATURE:
-            return (
-                temperatures[zone_id] >= condition.temperature
-            )
+        event_id = self.event_ids.get(zone_id)
 
-        if condition.mode == HoldEndMode.OTHER_ZONE_REACHES_TEMPERATURE:
-            return (
-                temperatures[condition.source_zone]
-                >= condition.temperature
-            )
+        if event_id is None:
+            return False
 
-        return False
+        return self.event_manager.has_event(event_id)
 
     def get_status(self):
         snapshot = self.simulator.read_snapshot()
