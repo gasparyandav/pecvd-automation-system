@@ -1,427 +1,598 @@
 # PECVD Automation System — System Requirements
 
-**Document:** `SYSTEM_REQUIREMENTS.md`  
-**Status:** Draft baseline — requirements agreed in project discussions  
-**System:** Three-zone PECVD temperature-process automation  
-**Implementation status:** Simulation-first; hardware integration is not yet approved
+**Document:** SYSTEM_REQUIREMENTS.md
+**Version:** 2.0
+**Status:** Draft requirements baseline
+**Equipment:** CY-PECVD-T01
+**Implementation:** Simulation-first
+**Hardware integration:** Not yet approved
 
 ---
 
-## 1. Purpose and scope
+## 1. Purpose and Scope
 
-The system will let an operator configure, validate, run, monitor, pause, resume, and abort multi-step temperature recipes for three independent thermal zones. It will also display pressure readings for monitoring.
+The PECVD Automation System is a supervisory desktop application for a three-zone PECVD device.
 
-The system must support:
-- Three independently configured thermal zones.
-- Multi-step recipes per zone.
-- Sequential and simultaneous operation.
-- Cross-zone dependencies and event-driven transitions.
-- Automatic temperature maintenance during HOLD.
-- Passive cooling when heating is disabled.
-- Global PAUSE, RESUME, and STOP controls.
-- Recipe validation, event tracking, status reporting, and safety fault handling.
+The application shall extend the existing factory control system by providing:
 
-The first implementation target is a simulator. Real equipment control is a separate engineering phase and must not be inferred from simulator success.
+- Factory temperature program editing.
+- Cross-zone automation.
+- Individual and global zone commands.
+- Real-time monitoring.
+- Conditional and event-driven actions.
+- Program and automation profile management.
+- Process history and diagnostics.
 
-## 2. Terms
+The application shall not replace the factory temperature regulation system or directly control heater power.
 
-| Term | Meaning |
+## 2. Equipment Specification
+
+| Parameter | Value |
 |---|---|
-| Zone | One of the three independently controlled thermal zones |
-| Recipe | A complete process definition containing a step sequence for each configured zone |
-| Step | One operation in a zone recipe |
-| Condition | A Boolean expression that determines whether a step may start or finish |
-| Event | A recorded occurrence, such as a step starting or a temperature threshold being crossed |
-| Target temperature | The temperature a HEAT, HOLD, or COOL step uses |
-| Passive cooling | Temperature reduction while the zone heater is disabled; no active cooling command is assumed |
-| Global PAUSE | Pauses the process and turns off all three heaters |
-| Global STOP | Aborts the current process and turns off all three heaters |
-| RESUME | Continues the paused step using current measured temperatures |
-| FAULT | A safety-related or equipment-related error state requiring fault handling |
+| Manufacturer | Zhengzhou CY Scientific Instrument Co., Ltd. |
+| Model | CY-PECVD-T01 |
+| Factory number | CY-810-20230324A |
+| Production date | 2023-06-10 |
+| Rated maximum working temperature | 1100°C |
+| Rated power | 6.5 kW |
+| Power supply | AC 220V, 50Hz |
+| Thermal zones | 3 |
+| Temperature points per zone | 30 |
+| Observed tested heating rate | 50°C/min |
+| Controller model | TBD |
+| Communication protocol | TBD |
+| Register map | TBD |
 
-## 3. Confirmed operating rules
+The observed heating rate is not a verified equipment safety limit.
 
-The following rules have been explicitly agreed:
+The rated maximum working temperature does not establish a safe operating temperature for every process, material, or zone.
 
-1. The system has three thermal zones: Zone 1, Zone 2, and Zone 3.
-2. Each zone has its own ordered list of recipe steps.
-3. Zones can operate independently and simultaneously.
-4. One zone can start or advance based on another zone's temperature, step event, or completion event.
-5. A zone can execute multiple heating stages, for example 150°C followed by 200°C.
-6. HOLD automatically reheats as needed to maintain its target temperature.
-7. HOLD ends only when its configured completion condition is satisfied.
-8. COOL supports completion by reaching a target temperature or by satisfying a configured condition.
-9. WAIT waits for its configured condition and does not request heating.
-10. COMPLETE turns the zone heater off and the zone cools naturally.
-11. Global PAUSE turns off all three heaters; the zones cool naturally while paused.
-12. RESUME continues the current step using actual current temperatures; it does not restart the step from its initial temperature.
-13. Global STOP turns off all three heaters, aborts the process, and allows natural cooling.
-14. Pressure is displayed/recorded for monitoring only. No pressure-control action is currently required.
-15. Simulation and tests must be completed before hardware integration is considered.
+## 3. Terminology
 
-## 4. System architecture
-
-The software should be separated into the following responsibilities:
-
-- **Recipe Manager:** create, load, save, list, and version recipes.
-- **Recipe Validator:** validate step definitions, references, limits, and dependency graphs before execution.
-- **Multi-Zone Sequence Engine:** coordinate the overall process and global lifecycle.
-- **Zone Engine:** maintain the state and current step for each zone.
-- **Step Engine:** execute HEAT, HOLD, COOL, WAIT, and COMPLETE behavior.
-- **Condition Engine:** evaluate simple and compound conditions.
-- **Event Manager:** publish and retain process events for dependent steps.
-- **Safety Manager:** handle faults, limits, and safe-output requests.
-- **Device Interface:** abstract simulator and future hardware communication.
-- **UI:** let an operator configure recipes and observe process state, temperatures, pressure, and alarms.
-
-A zone engine must not directly control another zone. Cross-zone coordination must occur through conditions/events managed by the sequence and condition layers.
-
-## 5. Recipe model
-
-A recipe contains up to three zone definitions. A zone definition contains an ordered list of steps.
-
-Each step should have:
-- A unique `step_id` within the recipe.
-- A `step_type`.
-- Optional `start_when` condition.
-- Type-specific parameters.
-- A required or explicitly defined completion behavior.
-- Optional timeout and timeout policy where appropriate.
-
-Suggested conceptual structure:
-
-```text
-Recipe
-├── recipe_id
-├── name
-├── version
-├── process_limits
-└── zones
-    ├── zone_1
-    │   └── steps[]
-    ├── zone_2
-    │   └── steps[]
-    └── zone_3
-        └── steps[]
-```
-
-The final serialization format and schema version must be defined during implementation. JSON is the proposed initial storage format.
-
-### 5.1 Step types
-
-| Step type | Required behavior | Completion |
-|---|---|---|
-| `HEAT` | Heat toward a configured target at a configured ramp rate | Target reached |
-| `HOLD` | Maintain target using automatic reheating | Configured `complete_when` condition |
-| `COOL` | Heater off; allow passive cooling | Target reached or configured condition, according to selected mode |
-| `WAIT` | Wait for a configured condition; do not request heating | Condition satisfied |
-| `COMPLETE` | Finish the zone recipe and keep heater off | Terminal zone state |
-
-### 5.2 HEAT parameters
-
-A HEAT step should define:
-- `target_temperature`
-- `heating_rate`
-- Optional `start_when`
-- Optional timeout and timeout policy
-
-The simulator must approach the target without overshooting it. Real-device ramp-rate behavior must be confirmed against the controller's capabilities before hardware integration.
-
-
-
-### 5.2.1 HEAT completion and waiting for the next step
-
-When a HEAT step reaches its target, that step becomes `COMPLETED`. If the next step's
-`start_when` condition is not yet true, the zone enters the zone-level state
-`WAITING_FOR_NEXT_STEP`. The completed HEAT step remains completed; the zone does not
-re-enter that step.
-
-During `WAITING_FOR_NEXT_STEP`, the zone maintains the previous HEAT target using
-passive cooling and automatic reheating:
-
-- No active cooling is requested.
-- If measured temperature is above the maintenance target, the heater request is OFF.
-- The zone is allowed to cool naturally.
-- If measured temperature falls below the configured maintenance band's lower
-  threshold, automatic reheating is requested toward the previous HEAT target.
-- When the next step's `start_when` condition becomes true, the next step starts
-  according to its own type and configuration.
-
-The maintenance band, including its lower threshold / hysteresis behavior, must be
-configurable and validated. Do not hard-code a numeric tolerance or hysteresis value.
-The exact control algorithm, sensor filtering, and control-cycle timing remain
-engineering parameters to be established from device/controller requirements.
-
-`WAITING_FOR_NEXT_STEP` is a zone-level state, not a step state. The preceding HEAT
-step is `COMPLETED`; the next step is pending/waiting for its own start condition.
-
-### 5.3 HOLD parameters
-
-A HOLD step should define:
-- `target_temperature`
-- Required `complete_when` condition
-- Optional temperature tolerance/deadband, to be specified before implementation
-- Optional timeout and timeout policy
-
-The controller should request heating when the measured temperature is below the effective hold target, and stop requesting heat when the target/tolerance is satisfied. The exact control algorithm, hysteresis, sensor filtering, and control-cycle timing must be engineered and validated; a simulator's ideal control is not proof of physical control performance.
-
-HOLD completion is condition-based. Supported condition families should include temperature conditions, elapsed time, step/zone events, and manual operator confirmation.
-
-### 5.4 COOL parameters
-
-A COOL step must keep the heater off and rely on passive cooling. It supports:
-- Completion when a configured target temperature is reached; or
-- Completion when a configured condition is satisfied.
-
-The selected completion mode must be explicit. No active cooling hardware or cooling command is assumed.
-
-### 5.5 WAIT parameters
-
-A WAIT step must have a valid condition. While waiting, the step must not request heating. The zone remains subject to the global safety system.
-
-### 5.6 COMPLETE behavior
-
-When a zone reaches COMPLETE:
-- Its heater output is off.
-- Its recipe state becomes completed.
-- Its temperature is allowed to decrease naturally.
-- Other zones continue unless the overall recipe/process completion rule or a global command says otherwise.
-
-## 6. Conditions and events
-
-### 6.1 Simple condition types
-
-The initial condition model should support:
-
-| Condition | Meaning |
+| Term | Definition |
 |---|---|
-| `TEMPERATURE_AT_OR_ABOVE` | Current temperature is greater than or equal to a threshold |
-| `TEMPERATURE_AT_OR_BELOW` | Current temperature is less than or equal to a threshold |
-| `TEMPERATURE_CROSSES_UP` | Temperature crosses a threshold from below to at/above |
-| `TEMPERATURE_CROSSES_DOWN` | Temperature crosses a threshold from above to at/below |
-| `STEP_STARTED` | A referenced zone step has started |
-| `STEP_COMPLETED` | A referenced zone step has completed |
-| `ZONE_COMPLETED` | A referenced zone recipe has completed |
-| `TIME_ELAPSED` | A duration measured from a defined step/process start has elapsed |
-| `MANUAL` | An authorized operator has confirmed the condition |
+| Zone | An independently operated thermal zone |
+| Factory Program | The temperature and time configuration executed by the factory controller |
+| Program Point | A configured temperature and its associated outgoing duration |
+| Factory Step | A transition between consecutive temperature points |
+| Automation Profile | A collection of cross-zone automation rules |
+| Condition | A Boolean expression evaluated using valid process data |
+| Event | An observed process occurrence |
+| Action | A requested factory-level operation |
+| PV | Process value or measured temperature |
+| SV | Set value or target temperature |
+| HOLD | Factory mode that maintains temperature and pauses step timing |
+| STOP | Factory command that stops and resets zone execution |
+| TBD | To Be Determined |
 
-Condition names are conceptual identifiers; exact enum names may be refined while preserving the semantics.
+## 4. Confirmed Factory Behavior
 
-### 6.2 Level conditions versus edge events
+### 4.1 Independent Zone Operation
 
-The system must distinguish:
-- **Level condition:** e.g. `TEMPERATURE_AT_OR_ABOVE`. If already true when evaluated, it is true immediately.
-- **Edge condition:** e.g. `TEMPERATURE_CROSSES_UP`. It is true only when a below-to-at/above transition is observed.
+- FAC-001: The equipment has three thermal zones.
+- FAC-002: Each zone has its own factory temperature program.
+- FAC-003: All three zones can operate simultaneously.
+- FAC-004: Stopping one zone does not stop the other zones.
+- FAC-005: According to reported operation, a technical fault in one zone does not automatically stop the other zones.
+- FAC-006: The main factory screen provides global Heating, Hold, and Stop commands.
 
-This distinction prevents a dependent step from waiting forever when a threshold was already reached before the dependent step became active.
+FAC-005 describes reported factory behavior, not an approved system-wide safety policy.
 
-Edge events must be latched for the duration of the recipe so a dependent zone does not miss an event merely because it evaluates later in the same control cycle.
+### 4.2 Temperature Programs
 
-### 6.3 Compound conditions
+- FAC-007: Each zone provides 30 temperature points.
+- FAC-008: Time1 defines the planned duration from Temperature1 to Temperature2.
+- FAC-009: The transition from Temperature1 to Temperature2 is Step 1.
+- FAC-010: Equal consecutive temperatures represent a temperature-maintenance interval.
+- FAC-011: A descending temperature transition disables heating and permits natural cooling.
+- FAC-012: At initial program startup, step timing begins after the configured initial temperature is reached.
+- FAC-013: The factory interface permits temperature and time editing during operation.
+- FAC-014: The operator normally configures the final part of the program to disable heating and allow cooling.
 
-Support nested Boolean expressions:
-- `AND`: every child condition must be true.
-- `OR`: at least one child condition must be true.
+The exact program termination mechanism, unused point representation, zero-duration behavior, and cooling transition completion criteria remain TBD.
 
-Examples:
-- `(Zone 2 >= 200°C) AND (Zone 3 Step 1 completed)`
-- `(Zone 2 >= 200°C) OR (Zone 3 Step 1 completed)`
+### 4.3 Heating
 
-The validator must reject empty or malformed compound expressions and invalid references.
+- FAC-015: Heating starts or resumes factory program execution.
+- FAC-016: Following Stop, Heating starts from the first step unless another starting step has been explicitly selected.
+- FAC-017: Following Hold, Heating resumes the interrupted step.
 
-### 6.4 Event identity and lifecycle
+### 4.4 Hold
 
-Events should have stable identifiers and source references. The system must prevent accidental duplicate registration, define whether events are one-shot or repeatable, and clear recipe-scoped event state when a new run is initialized. Event history should remain available for UI/logging during the run.
+- FAC-018: Hold maintains the temperature measured when the Hold command is applied.
+- FAC-019: Hold pauses the current step timer.
+- FAC-020: Resuming with Heating continues the interrupted step and its remaining time.
+- FAC-021: The factory interface permits step selection while in Hold mode.
 
-## 7. Zone and process states
+### 4.5 Stop
 
-### 7.1 Zone states
+- FAC-022: Stop terminates the current zone execution.
+- FAC-023: Stop resets execution progress and step timing.
+- FAC-024: The next ordinary Heating command starts from the first step.
 
-Suggested zone states:
-- `IDLE`
-- `WAITING`
-- `HEATING`
-- `HOLDING`
-- `COOLING`
-- `COMPLETED`
-- `FAULT`
+Stop must not be interpreted as successful program completion.
 
-The zone's current step type and execution state should both be available. For example, the process can show a HOLD step while the zone state is HOLDING.
+### 4.6 Step Selection
 
-### 7.2 Overall process states
+- FAC-025: The factory interface displays the current step.
+- FAC-026: The operator can select a starting step before Heating.
+- FAC-027: The factory interface permits step changes during Heating and Hold.
+- FAC-028: Changing the step resets its elapsed time.
 
-- `IDLE`
-- `RUNNING`
-- `PAUSED`
-- `COMPLETED`
-- `ABORTED`
-- `FAULT`
+External step-selection capability and exact transition behavior must be verified before hardware use.
 
-The overall process can be RUNNING while individual zones are in different states.
+### 4.7 Power Recovery
 
-### 7.3 Completion of the overall process
+- FAC-029: Execution progress resets following a power interruption, according to reported behavior.
 
-The overall process becomes COMPLETED only when every participating zone recipe has reached its terminal COMPLETE state. A zone finishing must not automatically stop other zones.
+Automatic restart behavior and program data retention require further verification.
 
-## 8. Global controls
+## 5. System Architecture
 
-### 8.1 PAUSE
+The application shall use separated presentation, application, domain, and infrastructure layers.
 
-When PAUSE is requested:
-- Turn off heater requests for all three zones.
-- Keep monitoring temperatures and pressure.
-- Let all zones cool naturally.
-- Freeze recipe step progression and step timers while paused.
-- Mark the overall process PAUSED.
-- Preserve the active step and event context needed for a safe resume.
+### 5.1 Presentation Layer
 
-PAUSE is not an emergency stop and must not be represented as a safety-rated function.
+- Dashboard.
+- Factory Program Editor.
+- Automation Rule Editor.
+- Manual Control Panel.
+- Process Monitoring.
+- Alarm and History views.
 
-### 8.2 RESUME
+### 5.2 Application Layer
 
-RESUME:
-- Is accepted only from PAUSED, subject to safety checks.
-- Continues the same current step; it does not reset the recipe or step.
-- Re-evaluates the current step using fresh measured temperatures.
-- For HEAT, continues toward its target based on the current temperature.
-- For HOLD, reheats toward the hold target as needed.
-- For COOL, continues passive cooling.
-- For WAIT, re-evaluates its condition.
-- For COMPLETE, keeps the heater off.
-- Resumes paused step timers according to the defined timer policy.
+- Factory Program Manager.
+- Automation Engine.
+- Command Manager.
+- Monitoring Manager.
+- Alarm Manager.
+- Process Session Manager.
 
-If a safety condition is not healthy, RESUME must be rejected.
+### 5.3 Domain Layer
 
-### 8.3 Global STOP
+- Factory program models.
+- Automation profile models.
+- Condition models.
+- Event models.
+- Command models.
+- State models.
+- Validation rules.
 
-When Global STOP is requested:
-- Turn off heater requests for all three zones.
-- Mark the process ABORTED.
-- Do not automatically continue the recipe.
-- Allow natural cooling.
-- Require a new explicit process start to run a recipe again.
+### 5.4 Infrastructure Layer
 
-### 8.4 FAULT
+- Device Interface.
+- Factory Device Simulator.
+- Future Hardware Adapter.
+- Program and profile repositories.
+- Logging and persistence.
 
-A FAULT:
-- Must cause the configured safe response, including heater-off requests.
-- Must stop normal recipe progression.
-- Must be visible to the operator with cause and timestamp.
-- Must not be cleared by ordinary RESUME.
-- Requires fault acknowledgement and recovery checks as defined by the safety design.
+### 5.5 Architecture Boundaries
 
-## 9. Safety and equipment boundaries
+- SYS-001: Factory temperature regulation shall remain independent of the desktop application.
+- SYS-002: All device commands shall pass through the Command Manager and Device Interface.
+- SYS-003: The Automation Engine shall not directly access hardware registers.
+- SYS-004: The UI shall not directly communicate with hardware.
+- SYS-005: Simulator and hardware implementations shall expose compatible device interfaces.
+- SYS-006: Pressure shall remain read-only.
+- SYS-007: The existing simulation implementation shall be preserved as a regression baseline during migration.
 
-This project is initially simulator-only. The following are mandatory before real equipment operation:
+## 6. Device Interface
 
-1. Confirm the exact controller/PLC model, supported protocol, I/O mapping, sensor types, and controller operating modes.
-2. Obtain the equipment electrical and control documentation.
-3. Define validated temperature limits, ramp-rate limits, sensor-failure behavior, and interlocks from equipment documentation and qualified engineering review.
-4. Use independent hardware safety protections; the PC application must not be the sole safety layer.
-5. Ensure heater power is switched by appropriately rated industrial control hardware, not directly by a PC.
-6. Define safe behavior for communication loss, stale sensor readings, out-of-range readings, emergency stop, and power recovery.
-7. Verify that a PC restart or application crash cannot leave heaters energized unexpectedly.
-8. Have qualified personnel review wiring, power electronics, grounding, over-temperature protection, and emergency-stop design.
+### 6.1 Read Operations
 
-No protocol such as Modbus/RS-485 may be assumed until the actual controller documentation confirms it.
+The interface shall support the following logical operations:
 
-Pressure is currently read-only monitoring. No pressure-control action is in scope unless separately specified and approved.
+- DEV-001: Read measured temperature for each zone.
+- DEV-002: Read target temperature for each zone.
+- DEV-003: Read the current factory step.
+- DEV-004: Read elapsed step time.
+- DEV-005: Read factory operating mode.
+- DEV-006: Read factory temperature programs.
+- DEV-007: Read pressure.
+- DEV-008: Read available alarm and fault indicators.
+- DEV-009: Report connection status and data quality.
 
-## 10. Validation and error handling
+### 6.2 Write Operations
 
-Before a recipe can start, validate:
-- Unique recipe and step identifiers.
-- Zone IDs restricted to the three configured zones.
-- Valid step parameters and condition structures.
-- Numeric values are finite and within configured limits.
-- Positive heating rates and valid durations.
-- All zone/step references exist.
-- No self-dependencies or dependency cycles that prevent progress.
-- Every HOLD/WAIT/COOL step has a defined completion policy.
-- All terminal paths are defined.
-- Any timeout has an explicit timeout action.
-- The recipe can be serialized and loaded without losing meaning.
+- DEV-010: Request Heating for a selected zone.
+- DEV-011: Request Hold for a selected zone.
+- DEV-012: Request Stop for a selected zone.
+- DEV-013: Request selection of a factory step.
+- DEV-014: Write a validated factory program.
+- DEV-015: Request global Heating, Hold, and Stop.
 
-Validation limits must come from a controlled configuration based on verified equipment data, not hard-coded guesses.
+These are required application capabilities, not confirmed hardware communication operations.
 
-Errors should be explicit and actionable. Invalid recipes must not be partially loaded or started.
+Unsupported operations shall be explicitly reported and shall not be silently emulated in hardware mode.
 
-## 11. Monitoring and logging
+## 7. Factory Program Management
 
-The system should expose, for each zone:
-- Current temperature.
+### 7.1 Program Model
+
+A Factory Program shall contain:
+
+- Program identifier.
+- Program name.
+- Version.
+- Zone identifier.
+- Ordered temperature points.
+- Equipment compatibility information.
+
+Each Program Point shall contain:
+
+- Point number.
+- Temperature in degrees Celsius.
+- Duration to the next point in minutes.
+
+The final point representation shall remain configurable until the factory termination mechanism is verified.
+
+### 7.2 Transition Classification
+
+For two consecutive points:
+
+- Increasing temperature represents a heating transition.
+- Equal temperatures represent a maintenance interval.
+- Decreasing temperature represents a passive cooling transition.
+
+The nominal heating rate may be calculated as:
+
+`(next_temperature - current_temperature) / duration_minutes`
+
+This calculation describes the programmed transition, not guaranteed physical behavior.
+
+Passive cooling shall not be represented as a guaranteed linear temperature ramp.
+
+### 7.3 Program Requirements
+
+- PRG-001: The editor shall support up to 30 temperature points per zone.
+- PRG-002: Programs shall be editable and stored locally.
+- PRG-003: Programs shall be readable from compatible factory controllers.
+- PRG-004: Validated programs shall be writable to compatible factory controllers.
+- PRG-005: Program changes shall be versioned.
+- PRG-006: The editor shall display a planned temperature curve.
+- PRG-007: Planned and measured temperature curves shall be distinguishable.
+- PRG-008: Saving a local program shall not start equipment.
+- PRG-009: Writing a factory program shall not implicitly start Heating.
+- PRG-010: The initial hardware release shall prohibit program writes to an operating zone.
+- PRG-011: Existing factory program data shall be backed up before modification.
+- PRG-012: Written values shall be read back and verified.
+- PRG-013: Failed, partial, or uncertain writes shall block application-issued starts until reconciled.
+- PRG-014: Program values shall be validated against verified equipment and process limits.
+
+Online editing may be introduced in a later release after its behavior and safety implications are verified.
+
+## 8. Cross-Zone Automation
+
+### 8.1 Automation Profile
+
+An Automation Profile shall contain:
+
+- Profile identifier.
+- Name.
+- Version.
+- Associated factory program versions.
+- Participating zones.
+- Initial actions.
+- Automation rules.
+
+Each Automation Rule shall contain:
+
+- Rule identifier.
+- Name.
+- Enabled state.
+- Trigger or condition.
+- One or more actions.
+- Execution policy.
+
+### 8.2 Supported Conditions
+
+- CON-001: Measured temperature at or above a threshold.
+- CON-002: Measured temperature at or below a threshold.
+- CON-003: Factory step started.
+- CON-004: Factory step completed.
+- CON-005: Factory program completed.
+- CON-006: Factory operating mode.
+- CON-007: Elapsed time.
+- CON-008: Manual operator confirmation.
+- CON-009: Compound AND conditions.
+- CON-010: Compound OR conditions.
+
+Step completion and program completion conditions shall remain unavailable in hardware mode until reliable detection is verified.
+
+### 8.3 Supported Actions
+
+- Heating.
+- Hold.
+- Stop.
+- Select Step.
+- Start From Step.
+
+Start From Step is a compound operation requiring confirmed step selection before Heating is requested.
+
+The initial hardware release shall restrict Start From Step to verified permitted states.
+
+### 8.4 Automation Requirements
+
+- AUT-001: Rules shall support dependencies between different zones.
+- AUT-002: Multiple zones shall be monitored concurrently.
+- AUT-003: Multiple independent rules shall be supported.
+- AUT-004: Rules shall execute once per automation session by default.
+- AUT-005: Rules shall not repeatedly issue commands while a condition remains true.
+- AUT-006: Conflicting actions shall be detected and blocked.
+- AUT-007: Automation shall require explicit operator arming.
+- AUT-008: Manual Stop shall inhibit automatic restart of the affected zone until explicitly authorized.
+- AUT-009: Automation shall not automatically restart following reconnection or application restart.
+- AUT-010: Each action shall have an independently tracked result.
+- AUT-011: Active automation profiles shall use an immutable versioned snapshot.
+- AUT-012: Unsupported or unobservable conditions shall prevent affected profiles from being armed.
+
+### 8.5 Illustrative Rule
+
+IF Zone 1 starts Step 4
+
+THEN request Heating for Zone 3.
+
+This example illustrates cross-zone coordination and is not an approved physical process recipe.
+
+## 9. Conditions and Events
+
+- EVT-001: Level conditions and edge-triggered events shall be distinguished.
+- EVT-002: Events shall include timestamps and source zone identifiers.
+- EVT-003: Events shall be associated with an automation session.
+- EVT-004: Stale or invalid measurements shall not trigger actions.
+- EVT-005: Initial connection snapshots shall not be interpreted as new step-start events.
+- EVT-006: Manual step changes shall not be interpreted as successful step completion.
+- EVT-007: Stop and power-reset events shall not be interpreted as successful program completion.
+- EVT-008: Previously recorded events may be retained within the current session for dependent rules.
+- EVT-009: Events from previous sessions shall not trigger a new session.
+- EVT-010: Missed or ambiguous transitions shall be reported rather than reconstructed without evidence.
+
+## 10. State Management
+
+### 10.1 Factory Zone Modes
+
+The confirmed factory operating modes are:
+
+| Mode | Meaning |
+|---|---|
+| STOPPED | Factory execution stopped |
+| HEATING | Factory program executing |
+| HOLD | Temperature maintained and step timing paused |
+
+HEATING describes factory program execution and does not prove that heater power is currently energized.
+
+### 10.2 Connection States
+
+- DISCONNECTED
+- CONNECTING
+- CONNECTED
+- DEGRADED
+
+### 10.3 Automation Session States
+
+- IDLE
+- ARMED
+- RUNNING
+- SUSPENDED
+- COMPLETED
+- ABORTED
+- FAULT
+
+Factory operating mode, connection state, and automation session state shall be maintained independently.
+
+An automation session shall not be marked COMPLETED solely because every zone reports STOPPED.
+
+## 11. Command Management
+
+- CMD-001: Every command shall have a unique identifier.
+- CMD-002: Commands shall be validated before transmission.
+- CMD-003: Command requests shall be logged.
+- CMD-004: Command results shall distinguish confirmed, rejected, failed, and unknown outcomes.
+- CMD-005: Sending a command shall not be treated as successful execution.
+- CMD-006: Device state shall be checked to confirm execution where supported.
+- CMD-007: Unknown outcomes shall require reconciliation.
+- CMD-008: State-changing commands shall not be blindly retried.
+- CMD-009: Stop requests shall take priority over conflicting automation requests.
+- CMD-010: Multi-zone commands shall track the result for each zone.
+- CMD-011: Partial command success shall be visible to the operator.
+- CMD-012: New commands shall be blocked when required device data is stale or unavailable, except separately verified protective command paths.
+
+The application shall not claim that an emergency or protective action succeeded without confirmation.
+
+## 12. Validation
+
+- VAL-001: Zone identifiers shall be restricted to Zones 1, 2, and 3.
+- VAL-002: Temperature values shall be finite.
+- VAL-003: Temperatures shall respect verified equipment and process limits.
+- VAL-004: Program point numbers shall be valid and unique.
+- VAL-005: Duration values shall comply with verified factory semantics.
+- VAL-006: All referenced zones and steps shall exist.
+- VAL-007: Condition structures shall be valid.
+- VAL-008: Rule identifiers shall be unique within a profile.
+- VAL-009: Detectable circular dependencies shall be rejected or reported.
+- VAL-010: Conflicting actions shall be identified.
+- VAL-011: Unsupported factory operations shall be rejected.
+- VAL-012: Validation errors shall identify the affected field or rule.
+
+Static dependency validation shall not be presented as proof that every possible automation session will complete.
+
+## 13. Monitoring and Logging
+
+### 13.1 Zone Monitoring
+
+Each zone shall display:
+
+- Measured temperature.
 - Target temperature.
-- Current step ID and type.
-- Zone state.
-- Heater request/output state (clearly distinguish requested from physically confirmed output).
-- Active condition/wait reason.
-- Fault/alarm state.
+- Current factory step.
+- Elapsed step time.
+- Factory operating mode.
+- Program identity where available.
+- Available fault indicators.
+- Data quality and update timestamp.
 
-Global monitoring should expose:
-- Overall process state.
-- Recipe identity/version.
-- Elapsed process time.
-- Pressure reading and timestamp/quality.
-- Event and transition history.
-- PAUSE/RESUME/STOP and fault history.
+### 13.2 Global Monitoring
 
-Missing or stale sensor values must be identified as invalid/stale, not silently displayed as current valid measurements.
+The application shall display:
 
-## 12. Persistence and recipe compatibility
+- Pressure in pascals.
+- Device connection status.
+- Automation session status.
+- Active automation profile.
+- Pending and completed actions.
+- Active alarms.
 
-- Recipes should be stored in a versioned format; JSON is the proposed first format.
-- A schema version is required to support future migrations.
-- Saving must be atomic so a partial write does not corrupt a recipe.
-- Loading must validate the complete recipe before making it available to run.
-- The active run should have a snapshot of the recipe version used to start it.
-- Editing a saved recipe must not silently mutate an already-running process.
+### 13.3 History
 
-## 13. UI requirements
+The application shall record:
 
-The future desktop UI should:
-- Display all three zones simultaneously.
-- Show current/target temperature, current step, state, and heater status.
-- Show pressure graphically as monitoring data.
-- Display recipe steps and cross-zone dependencies.
-- Provide clear Start, Pause, Resume, and Global Stop controls with confirmation where appropriate.
-- Show alarms, faults, stale sensor data, and event history.
-- Prevent invalid recipes from being started.
-- Make it clear when the system is in simulation mode versus hardware mode.
+- Temperature measurements.
+- Pressure measurements.
+- Factory mode changes.
+- Step transitions.
+- Automation rule evaluations and executions.
+- Manual commands.
+- Command outcomes.
+- Program changes.
+- Communication interruptions.
+- Fault and recovery events.
 
-## 14. Non-functional requirements
+Missing measurements shall not be replaced with fabricated values.
 
-- Deterministic and testable state transitions.
-- Separation of UI, process logic, safety logic, and device communication.
-- Clear logging and diagnosable errors.
-- Unit and integration test coverage for all critical behavior.
-- No dependence on UI responsiveness for control-loop safety.
-- Windows is the intended final-user desktop platform; development may continue on Ubuntu.
-- Hardware control must be independently reviewed and tested before deployment.
+## 14. Safety and Equipment Boundaries
 
-## 15. Open decisions / items requiring verification
+- SAFE-001: The application shall not directly switch heater power.
+- SAFE-002: Factory regulation and independent hardware safety protections shall remain responsible for physical equipment protection.
+- SAFE-003: The application shall not bypass factory interlocks.
+- SAFE-004: Communication loss shall suspend new automation actions.
+- SAFE-005: Communication loss shall be clearly reported.
+- SAFE-006: Reconnection shall require state reconciliation before automation can be rearmed.
+- SAFE-007: Application restart shall not automatically issue Heating.
+- SAFE-008: Uncertain equipment state shall block application-issued starts.
+- SAFE-009: Fault acknowledgement shall not automatically restart equipment.
+- SAFE-010: Simulation mode and hardware mode shall be clearly distinguishable.
+- SAFE-011: Hardware mode shall remain disabled until integration approval.
+- SAFE-012: Actual equipment limits and protective behavior shall be verified before physical operation.
+- SAFE-013: The desktop application shall not be treated as an emergency-stop or independent safety system.
 
-These are not silently assumed:
-1. Actual PLC/controller model and communication protocol.
-2. Actual maximum temperatures and ramp rates for each zone.
-3. Sensor types, accuracy, update frequency, and fault indicators.
-4. HOLD control tolerance, hysteresis/deadband, filtering, and control-cycle period.
-5. Whether a zone can be omitted from a recipe and how it is treated in overall completion.
-6. Timeout policies for HEAT, HOLD, COOL, and WAIT.
-7. Whether a condition/event may be reused by multiple steps and whether repeated events are needed.
-8. Exact timer behavior on PAUSE and FAULT. The baseline requirement is that process step timers freeze during PAUSE.
-9. Whether recipe editing is allowed during a run (baseline: no changes to the active run snapshot).
-10. Required audit-log retention and operator permissions.
+Communication loss does not guarantee that the factory controller has stopped heating.
+
+Actual safe behavior shall be established through equipment documentation and qualified engineering review.
+
+## 15. Persistence
+
+- DATA-001: Factory programs shall use a versioned storage format.
+- DATA-002: Automation profiles shall use a versioned storage format.
+- DATA-003: Stored data shall include a schema version.
+- DATA-004: Local file writes shall be atomic.
+- DATA-005: Loaded data shall be validated before use.
+- DATA-006: Editing a saved profile shall not silently modify an active automation session.
+- DATA-007: Process history shall identify the program and profile versions used.
+- DATA-008: Invalid or incompatible stored data shall be reported.
+
+JSON is the proposed initial format for programs and automation profiles.
+
+The process-history storage implementation shall be selected separately.
+
+## 16. User Interface
+
+- UI-001: Display all three zones simultaneously.
+- UI-002: Display measured and target temperatures.
+- UI-003: Display current steps and elapsed step times.
+- UI-004: Provide a Factory Program Editor.
+- UI-005: Provide an Automation Rule Editor.
+- UI-006: Display planned and measured temperature curves.
+- UI-007: Provide individual zone commands.
+- UI-008: Provide global commands.
+- UI-009: Display pressure as read-only monitoring data.
+- UI-010: Display communication status.
+- UI-011: Display alarms and command outcomes.
+- UI-012: Require explicit confirmation for significant state-changing operations.
+- UI-013: Prevent unsupported operations.
+- UI-014: Clearly indicate simulation or hardware mode.
+
+Windows is the intended operator platform.
+
+Ubuntu may be used for development and testing.
+
+## 17. Non-Functional Requirements
+
+- NFR-001: Separate domain logic from UI and hardware communication.
+- NFR-002: Support deterministic simulation and automated testing.
+- NFR-003: Use explicit and testable state transitions.
+- NFR-004: Use type annotations for core interfaces and models.
+- NFR-005: Provide actionable errors and diagnostic logs.
+- NFR-006: Avoid blocking the UI during device communication.
+- NFR-007: Do not depend on UI responsiveness for physical safety.
+- NFR-008: Preserve existing regression tests during migration.
+- NFR-009: Support Windows deployment.
+- NFR-010: Maintain requirements-to-test traceability.
+
+## 18. Open Technical Questions
+
+| ID | Open question |
+|---|---|
+| TBD-001 | Exact controller and PLC models |
+| TBD-002 | Supported communication interfaces and protocols |
+| TBD-003 | Register map and command encoding |
+| TBD-004 | External program read/write capabilities |
+| TBD-005 | Program termination and unused point representation |
+| TBD-006 | Zero-duration behavior |
+| TBD-007 | Behavior when target temperature is not reached within the programmed duration |
+| TBD-008 | Passive cooling step completion criteria |
+| TBD-009 | Reliable distinction between natural completion and manual Stop |
+| TBD-010 | Verified zone-specific temperature and ramp-rate limits |
+| TBD-011 | Temperature sensor type, accuracy, and failure behavior |
+| TBD-012 | Independent over-temperature protection |
+| TBD-013 | Factory communication-loss behavior |
+| TBD-014 | Automatic restart behavior following power recovery |
+| TBD-015 | Program data retention following power recovery |
+| TBD-016 | Exact behavior of step selection during Heating and Hold |
+| TBD-017 | Temperature tolerance and timing behavior at step entry |
+| TBD-018 | External command confirmation capabilities |
+| TBD-019 | Factory program editing consistency and write semantics |
+| TBD-020 | Operator permissions and history retention |
+
+Unknown behavior shall not be silently treated as confirmed factory behavior.
+
+## 19. Acceptance Criteria
+
+### 19.1 Simulation Release
+
+The simulation release shall demonstrate:
+
+- Independent operation of three simulated zones.
+- Factory program editing and validation.
+- Correct confirmed Heating, Hold, and Stop semantics.
+- Step selection and timer reset behavior.
+- Cross-zone rule execution.
+- Duplicate action prevention.
+- Conflict detection.
+- Communication-loss simulation.
+- Command result tracking.
+- Program and profile persistence.
+- Deterministic unit and integration tests.
+- Preservation of the existing regression baseline.
+
+Unverified factory behavior shall be represented by explicitly documented simulation policies.
+
+### 19.2 Hardware Integration Gate
+
+Hardware integration shall require:
+
+- Verified equipment identity.
+- Controller and communication documentation.
+- Verified register and command mappings.
+- Verified operating limits.
+- Confirmed protective behavior and independent safety systems.
+- Read-only communication validation.
+- Approved command and program-write procedures.
+- Qualified engineering review.
+- Controlled hardware acceptance testing.
+
+Successful simulation testing alone shall not authorize physical equipment operation.
 
 ---
 
-## 16. Acceptance criteria
-
-The requirements baseline is ready for implementation when:
-- Every confirmed rule in Section 3 has a corresponding test.
-- Every step type has defined start, execution, completion, and interruption behavior.
-- Conditions clearly distinguish level checks from edge events.
-- Three zones can progress independently and concurrently.
-- PAUSE, RESUME, STOP, and FAULT are distinct and tested.
-- Recipe validation catches invalid references and dependency cycles.
-- Simulator behavior is not misrepresented as real hardware behavior.
-- Hardware-specific limits and protocols remain blocked until verified from equipment documentation.
+**End of document**
