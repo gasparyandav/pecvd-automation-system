@@ -30,6 +30,7 @@ from desktop.core.command_models import (
     CommandRequest,
     CommandResult,
     CommandStatus,
+    CommandType,
 )
 
 
@@ -69,8 +70,13 @@ class FactorySimulator(DeviceInterface):
     The simulator implements the common device interface
     without communicating with physical equipment.
 
-    Phase 3.1 supports initialization, connection
-    management, capabilities, and device observations.
+    Supported functionality:
+
+    - Connection management.
+    - Device snapshots.
+    - Independent zone programs.
+    - Program reading and writing.
+    - Program write confirmation.
     """
 
     def __init__(self) -> None:
@@ -89,8 +95,8 @@ class FactorySimulator(DeviceInterface):
         self._pressure = DEFAULT_PRESSURE
 
         self._capabilities = DeviceCapabilities(
-            can_read_program=False,
-            can_write_program=False,
+            can_read_program=True,
+            can_write_program=True,
             can_heat=False,
             can_hold=False,
             can_stop=False,
@@ -120,8 +126,8 @@ class FactorySimulator(DeviceInterface):
     def disconnect(self) -> None:
         """Close the simulated connection.
 
-        Disconnecting does not reset zone state
-        or change zone operating modes.
+        Disconnecting does not reset zone state,
+        remove programs, or change operating modes.
         """
 
         self._connection_status = (
@@ -164,59 +170,196 @@ class FactorySimulator(DeviceInterface):
         self,
         zone_id: int,
     ) -> FactoryProgram:
-        """Read a zone program.
+        """Read the configured program of a zone.
 
-        Program reading will be implemented
-        in Phase 3.2.
+        Reading a program does not modify the zone.
+
+        Raises:
+            ValueError: Invalid zone ID.
+            ConnectionError: Simulator is disconnected.
+            LookupError: No program is configured.
         """
 
         self._validate_zone_id(zone_id)
 
         self._require_connection()
 
-        raise NotImplementedError(
-            "Program reading is not implemented yet"
-        )
+        program = self._zones[zone_id].program
+
+        if program is None:
+            raise LookupError(
+                f"No program configured for zone {zone_id}"
+            )
+
+        return program
 
     def execute_command(
         self,
         request: CommandRequest,
     ) -> CommandResult:
-        """Reject commands that are not implemented.
-
-        No command changes simulator state
-        during Phase 3.1.
-        """
+        """Execute a supported simulator command."""
 
         if not isinstance(request, CommandRequest):
             raise ValueError(
                 "Request must be a CommandRequest"
             )
 
-        updated_at = max(
-            datetime.now(timezone.utc),
-            request.requested_at,
-        )
-
         if (
             self._connection_status
             is not ConnectionStatus.CONNECTED
         ):
-            return CommandResult(
-                request=request,
-                status=CommandStatus.REJECTED,
-                updated_at=updated_at,
-                message="Simulator is disconnected",
+            return self._reject_command(
+                request,
+                "Simulator is disconnected",
+            )
+
+        if request.command_type is CommandType.WRITE_PROGRAM:
+            return self._write_program(request)
+
+        return self._reject_command(
+            request,
+            (
+                f"Command {request.command_type.value} "
+                "is not implemented yet"
+            ),
+        )
+
+    def _write_program(
+        self,
+        request: CommandRequest,
+    ) -> CommandResult:
+        """Store and verify a factory program.
+
+        Program writing is permitted only when the
+        destination zone is in STOPPED mode.
+
+        Writing a program does not start heating.
+        """
+
+        zone = self._zones[request.zone_id]
+
+        program = request.program
+
+        if not isinstance(program, FactoryProgram):
+            return self._reject_command(
+                request,
+                "A valid factory program is required",
+            )
+
+        if program.zone_id != zone.zone_id:
+            return self._reject_command(
+                request,
+                "Program zone does not match request zone",
+            )
+
+        if zone.mode is not FactoryMode.STOPPED:
+            return self._reject_command(
+                request,
+                (
+                    f"Zone {zone.zone_id} must be STOPPED "
+                    "before writing a program"
+                ),
+            )
+
+        # Store the immutable program.
+        zone.program = program
+
+        # Reset program execution position.
+        zone.current_step = DEFAULT_STEP_NUMBER
+        zone.elapsed_step_seconds = 0.0
+
+        # Verify the stored program.
+        try:
+            stored_program = self.read_program(
+                zone.zone_id
+            )
+
+            if stored_program != program:
+                return self._unknown_command(
+                    request,
+                    "Stored program does not match request",
+                )
+
+            # Capture confirmation evidence.
+            snapshot = self.read_snapshot()
+
+        except (ConnectionError, LookupError):
+            return self._unknown_command(
+                request,
+                "Program write could not be verified",
+            )
+
+        confirmed_zone = snapshot.get_zone(
+            zone.zone_id
+        )
+
+        if (
+            not confirmed_zone.program_id.is_valid
+            or confirmed_zone.program_id.value
+            != program.program_id
+            or not confirmed_zone.mode.is_valid
+            or confirmed_zone.mode.value
+            is not FactoryMode.STOPPED
+            or not confirmed_zone.current_step.is_valid
+            or confirmed_zone.current_step.value
+            != DEFAULT_STEP_NUMBER
+            or not confirmed_zone.elapsed_step_seconds.is_valid
+            or confirmed_zone.elapsed_step_seconds.value
+            != 0.0
+        ):
+            return self._unknown_command(
+                request,
+                "Snapshot does not confirm program state",
             )
 
         return CommandResult(
             request=request,
-            status=CommandStatus.REJECTED,
-            updated_at=updated_at,
-            message=(
-                f"Command {request.command_type.value} "
-                "is not implemented yet"
+            status=CommandStatus.CONFIRMED,
+            updated_at=max(
+                snapshot.observed_at,
+                request.requested_at,
             ),
+            message=(
+                f"Program written and verified "
+                f"for zone {zone.zone_id}"
+            ),
+            confirmation_snapshot_id=(
+                snapshot.snapshot_id
+            ),
+        )
+
+    @staticmethod
+    def _reject_command(
+        request: CommandRequest,
+        message: str,
+    ) -> CommandResult:
+        """Return a rejected command result."""
+
+        return CommandResult(
+            request=request,
+            status=CommandStatus.REJECTED,
+            updated_at=max(
+                datetime.now(timezone.utc),
+                request.requested_at,
+            ),
+            message=message,
+        )
+
+    @staticmethod
+    def _unknown_command(
+        request: CommandRequest,
+        message: str,
+    ) -> CommandResult:
+        """Represent an unverified command outcome."""
+
+        return CommandResult(
+            request=request,
+            status=CommandStatus.UNKNOWN,
+            updated_at=max(
+                datetime.now(timezone.utc),
+                request.requested_at,
+            ),
+            message=message,
         )
 
     def _require_connection(self) -> None:

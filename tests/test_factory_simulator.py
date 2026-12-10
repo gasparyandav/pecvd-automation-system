@@ -64,14 +64,20 @@ class TestFactorySimulatorInitialization(
             capabilities.can_read_faults
         )
 
+        self.assertTrue(
+            capabilities.can_read_program
+        )
+
+        self.assertTrue(
+            capabilities.can_write_program
+        )
+
     def test_unimplemented_capabilities_are_disabled(self):
         capabilities = (
             self.simulator.get_capabilities()
         )
 
         for name in (
-            "can_read_program",
-            "can_write_program",
             "can_heat",
             "can_hold",
             "can_stop",
