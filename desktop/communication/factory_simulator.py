@@ -65,6 +65,7 @@ class _SimulatedZone:
     fault_codes: tuple[str, ...] = ()
 
     initial_temperature_reached: bool = False
+    program_completed: bool = False
 
     heating_rate: float = HEATING_RATE_PER_SECOND
     cooling_time_constant: float = COOLING_TIME_CONSTANT
@@ -237,6 +238,7 @@ class FactorySimulator(DeviceInterface):
         zone.elapsed_step_seconds = 0.0
 
         zone.initial_temperature_reached = False
+        zone.program_completed = False
 
         try:
             stored_program = self.read_program(zone.zone_id)
@@ -321,6 +323,12 @@ class FactorySimulator(DeviceInterface):
             )
 
         if zone.mode is FactoryMode.STOPPED:
+
+            if zone.program_completed:
+                zone.current_step = DEFAULT_STEP_NUMBER
+                zone.elapsed_step_seconds = 0.0
+
+            zone.program_completed = False
             zone.initial_temperature_reached = False
 
         zone.target_temperature = (
@@ -378,6 +386,7 @@ class FactorySimulator(DeviceInterface):
         zone.target_temperature = DEFAULT_TEMPERATURE
 
         zone.initial_temperature_reached = False
+        zone.program_completed = False
 
         return self._confirm_zone_state(
             request,
@@ -532,7 +541,7 @@ class FactorySimulator(DeviceInterface):
         if remaining_seconds <= 0.0:
             return
 
-        self._advance_program_step(
+        self._advance_program(
             zone,
             remaining_seconds,
         )
@@ -615,7 +624,6 @@ class FactorySimulator(DeviceInterface):
 
         # Initial preparation requires passive cooling.
         # Ambient temperature is approached asymptotically.
-        # A small tolerance is used when the target is ambient.
         cooling_threshold = initial_temperature
 
         if initial_temperature == AMBIENT_TEMPERATURE:
@@ -667,58 +675,132 @@ class FactorySimulator(DeviceInterface):
         )
 
     # =========================================================
-    # Program step simulation
+    # Automatic program transitions
     # =========================================================
+
+    def _advance_program(
+        self,
+        zone: _SimulatedZone,
+        elapsed_seconds: float,
+    ) -> None:
+        """
+        Advance the program across one or more transitions.
+
+        Unused time is transferred to the next step or to
+        passive cooling after natural program completion.
+        """
+
+        if zone.program is None:
+            return
+
+        remaining = elapsed_seconds
+
+        while (
+            remaining > 0.0
+            and zone.mode is FactoryMode.HEATING
+        ):
+            transition = zone.program.transitions[
+                zone.current_step - 1
+            ]
+
+            duration = (
+                transition.duration_minutes * 60.0
+            )
+
+            step_remaining = max(
+                0.0,
+                duration - zone.elapsed_step_seconds,
+            )
+
+            active_seconds = min(
+                remaining,
+                step_remaining,
+            )
+
+            self._advance_program_step(
+                zone,
+                active_seconds,
+            )
+
+            remaining = max(
+                0.0,
+                remaining - active_seconds,
+            )
+
+            if active_seconds < step_remaining:
+                break
+
+            zone.elapsed_step_seconds = duration
+
+            if zone.current_step == len(
+                zone.program.transitions
+            ):
+                self._complete_program(zone)
+
+            else:
+                zone.current_step += 1
+
+                zone.elapsed_step_seconds = 0.0
+
+                zone.target_temperature = (
+                    self._get_programmed_temperature(zone)
+                )
+
+        if (
+            remaining > 0.0
+            and zone.mode is FactoryMode.STOPPED
+        ):
+            self._update_stopped_zone(
+                zone,
+                remaining,
+            )
+
+    def _complete_program(
+        self,
+        zone: _SimulatedZone,
+    ) -> None:
+        """
+        Complete the program naturally.
+
+        Preserve the final step and elapsed step time.
+        Disable heating and allow passive cooling.
+        """
+
+        zone.mode = FactoryMode.STOPPED
+
+        zone.target_temperature = DEFAULT_TEMPERATURE
+
+        zone.program_completed = True
 
     def _advance_program_step(
         self,
         zone: _SimulatedZone,
         elapsed_seconds: float,
     ) -> None:
-        """
-        Advance the current step without changing step number.
-
-        Automatic step transitions will be implemented later.
-        """
+        """Advance only the supplied portion of the current step."""
 
         transition = zone.program.transitions[
             zone.current_step - 1
         ]
 
-        duration_seconds = (
+        duration = (
             transition.duration_minutes * 60.0
         )
 
-        remaining_step_seconds = max(
-            0.0,
-            duration_seconds - zone.elapsed_step_seconds,
-        )
-
-        active_seconds = min(
-            elapsed_seconds,
-            remaining_step_seconds,
-        )
-
         zone.elapsed_step_seconds = min(
-            duration_seconds,
-            zone.elapsed_step_seconds + active_seconds,
+            duration,
+            zone.elapsed_step_seconds + elapsed_seconds,
         )
 
         zone.target_temperature = (
             self._get_programmed_temperature(zone)
         )
 
-        start_temperature = (
-            transition.start_point.temperature
-        )
-
-        end_temperature = (
-            transition.end_point.temperature
-        )
-
         # Descending transitions use passive cooling only.
-        if end_temperature < start_temperature:
-
+        if (
+            transition.end_point.temperature
+            < transition.start_point.temperature
+        ):
             zone.measured_temperature = (
                 self._passive_temperature(
                     zone.measured_temperature,
@@ -727,28 +809,13 @@ class FactorySimulator(DeviceInterface):
                 )
             )
 
-            return
-
-        # Heating and maintenance transitions follow
-        # the programmed setpoint.
-        self._move_towards_target(
-            zone,
-            zone.target_temperature,
-            active_seconds,
-        )
-
-        # Until automatic transitions are implemented,
-        # maintain the endpoint after the step timer expires.
-        remaining_seconds = (
-            elapsed_seconds - active_seconds
-        )
-
-        if remaining_seconds > 0.0:
-
+        else:
+            # Heating and maintenance follow the programmed
+            # temperature using the existing thermal model.
             self._move_towards_target(
                 zone,
                 zone.target_temperature,
-                remaining_seconds,
+                elapsed_seconds,
             )
 
     @staticmethod

@@ -574,29 +574,28 @@ class TestStepTiming(ThermalTestCase):
             60.0,
         )
 
-    def test_current_step_does_not_advance_yet(self):
+    def test_completed_single_step_preserves_step_number(self):
         self.start_zone(
             duration_minutes=1.0,
         )
 
         self.simulator.update(120)
+        self.assertEqual(self.mode(), FactoryMode.STOPPED)
 
         self.assertEqual(
             self.get_zone().current_step.value,
             1,
         )
 
-    def test_program_endpoint_becomes_final_target(self):
+    def test_program_completion_disables_target(self):
         self.start_zone(
             end_temperature=200.0,
             duration_minutes=1.0,
         )
-
         self.simulator.update(120)
-
+        self.assertEqual(self.mode(), FactoryMode.STOPPED)
         self.assertAlmostEqual(
-            self.target_temperature(),
-            200.0,
+            self.target_temperature(), AMBIENT_TEMPERATURE
         )
 
     def test_reading_snapshot_does_not_advance_time(self):
@@ -725,7 +724,9 @@ class TestPassiveCooling(ThermalTestCase):
         )
 
         self.simulator.update(300)
-        self.simulator.update(60)
+        self.simulator.update(30)
+
+        self.assertEqual(self.mode(), FactoryMode.HEATING)
 
         self.assertGreater(
             self.measured_temperature(),
