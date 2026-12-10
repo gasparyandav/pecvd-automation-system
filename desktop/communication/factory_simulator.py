@@ -3,18 +3,16 @@
 
 from __future__ import annotations
 
+import math
+
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TypeVar
 from uuid import uuid4
 
-from desktop.communication.device_interface import (
-    DeviceInterface,
-)
+from desktop.communication.device_interface import DeviceInterface
 
-from desktop.core.factory_program_models import (
-    FactoryProgram,
-)
+from desktop.core.factory_program_models import FactoryProgram
 
 from desktop.core.device_models import (
     ConnectionStatus,
@@ -40,12 +38,17 @@ DEFAULT_TEMPERATURE = 25.0
 DEFAULT_PRESSURE = 326.0
 DEFAULT_STEP_NUMBER = 1
 
+AMBIENT_TEMPERATURE = 25.0
+HEATING_RATE_PER_SECOND = 1.0
+COOLING_TIME_CONSTANT = 600.0
+TEMPERATURE_TOLERANCE = 0.1
+
 T = TypeVar("T")
 
 
 @dataclass
 class _SimulatedZone:
-    """Internal mutable state of a simulated zone."""
+    """Internal mutable state of a simulated factory zone."""
 
     zone_id: int
 
@@ -61,28 +64,17 @@ class _SimulatedZone:
 
     fault_codes: tuple[str, ...] = ()
 
+    initial_temperature_reached: bool = False
+
+    heating_rate: float = HEATING_RATE_PER_SECOND
+    cooling_time_constant: float = COOLING_TIME_CONSTANT
+
 
 class FactorySimulator(DeviceInterface):
-    """Simulate the factory-level PECVD device.
-
-    Supported functionality:
-
-    - Connection management.
-    - Immutable device snapshots.
-    - Independent zone programs.
-    - Program reading and writing.
-    - Heating, Hold, and Stop commands.
-    - Command confirmation.
-
-    Thermal dynamics and automatic step progression
-    are not implemented yet.
-    """
+    """Protocol-independent simulator of the factory controller."""
 
     def __init__(self) -> None:
-
-        self._connection_status = (
-            ConnectionStatus.DISCONNECTED
-        )
+        self._connection_status = ConnectionStatus.DISCONNECTED
 
         self._zones = {
             zone_id: _SimulatedZone(zone_id=zone_id)
@@ -103,50 +95,42 @@ class FactorySimulator(DeviceInterface):
             can_read_faults=True,
         )
 
+    # =========================================================
+    # Connection management
+    # =========================================================
+
     @property
     def connection_status(self) -> ConnectionStatus:
-        """Return the current connection status."""
-
         return self._connection_status
 
     def connect(self) -> None:
-        """Establish a simulated connection.
+        """Establish a simulated communication connection."""
 
-        Connecting does not start or resume a program.
-        """
-
-        self._connection_status = (
-            ConnectionStatus.CONNECTED
-        )
+        self._connection_status = ConnectionStatus.CONNECTED
 
     def disconnect(self) -> None:
-        """Close the simulated connection.
+        """Disconnect communication without stopping the device."""
 
-        Disconnecting does not stop zone operation
-        or remove configured programs.
-        """
-
-        self._connection_status = (
-            ConnectionStatus.DISCONNECTED
-        )
+        self._connection_status = ConnectionStatus.DISCONNECTED
 
     def get_capabilities(self) -> DeviceCapabilities:
-        """Return currently implemented capabilities."""
+        """Return the currently supported device capabilities."""
 
         return self._capabilities
 
+    # =========================================================
+    # Snapshot and program reading
+    # =========================================================
+
     def read_snapshot(self) -> DeviceSnapshot:
-        """Return an immutable device snapshot."""
+        """Return an immutable snapshot of the current device state."""
 
         self._require_connection()
 
         observed_at = datetime.now(timezone.utc)
 
         zones = tuple(
-            self._create_zone_snapshot(
-                zone,
-                observed_at,
-            )
+            self._create_zone_snapshot(zone, observed_at)
             for zone in self._zones.values()
         )
 
@@ -162,11 +146,8 @@ class FactorySimulator(DeviceInterface):
             capabilities=self._capabilities,
         )
 
-    def read_program(
-        self,
-        zone_id: int,
-    ) -> FactoryProgram:
-        """Read the configured program of a zone."""
+    def read_program(self, zone_id: int) -> FactoryProgram:
+        """Read the configured factory program of a zone."""
 
         self._validate_zone_id(zone_id)
         self._require_connection()
@@ -180,21 +161,22 @@ class FactorySimulator(DeviceInterface):
 
         return program
 
+    # =========================================================
+    # Command execution
+    # =========================================================
+
     def execute_command(
         self,
         request: CommandRequest,
     ) -> CommandResult:
-        """Execute a supported simulator command."""
+        """Execute a supported factory command."""
 
         if not isinstance(request, CommandRequest):
             raise ValueError(
                 "Request must be a CommandRequest"
             )
 
-        if (
-            self._connection_status
-            is not ConnectionStatus.CONNECTED
-        ):
+        if self._connection_status is not ConnectionStatus.CONNECTED:
             return self._reject_command(
                 request,
                 "Simulator is disconnected",
@@ -214,17 +196,18 @@ class FactorySimulator(DeviceInterface):
 
         return self._reject_command(
             request,
-            (
-                f"Command {request.command_type.value} "
-                "is not implemented yet"
-            ),
+            f"Command {request.command_type.value} "
+            "is not implemented yet",
         )
+
+    # =========================================================
+    # Program writing
+    # =========================================================
 
     def _write_program(
         self,
         request: CommandRequest,
     ) -> CommandResult:
-        """Store and verify a factory program."""
 
         zone = self._zones[request.zone_id]
         program = request.program
@@ -244,20 +227,19 @@ class FactorySimulator(DeviceInterface):
         if zone.mode is not FactoryMode.STOPPED:
             return self._reject_command(
                 request,
-                (
-                    f"Zone {zone.zone_id} must be STOPPED "
-                    "before writing a program"
-                ),
+                f"Zone {zone.zone_id} must be STOPPED "
+                "before writing a program",
             )
 
         zone.program = program
+
         zone.current_step = DEFAULT_STEP_NUMBER
         zone.elapsed_step_seconds = 0.0
 
+        zone.initial_temperature_reached = False
+
         try:
-            stored_program = self.read_program(
-                zone.zone_id
-            )
+            stored_program = self.read_program(zone.zone_id)
 
             if stored_program != program:
                 return self._unknown_command(
@@ -273,23 +255,17 @@ class FactorySimulator(DeviceInterface):
                 "Program write could not be verified",
             )
 
-        confirmed_zone = snapshot.get_zone(
-            zone.zone_id
-        )
+        confirmed_zone = snapshot.get_zone(zone.zone_id)
 
         if (
             not confirmed_zone.program_id.is_valid
-            or confirmed_zone.program_id.value
-            != program.program_id
+            or confirmed_zone.program_id.value != program.program_id
             or not confirmed_zone.mode.is_valid
-            or confirmed_zone.mode.value
-            is not FactoryMode.STOPPED
+            or confirmed_zone.mode.value is not FactoryMode.STOPPED
             or not confirmed_zone.current_step.is_valid
-            or confirmed_zone.current_step.value
-            != DEFAULT_STEP_NUMBER
+            or confirmed_zone.current_step.value != DEFAULT_STEP_NUMBER
             or not confirmed_zone.elapsed_step_seconds.is_valid
-            or confirmed_zone.elapsed_step_seconds.value
-            != 0.0
+            or confirmed_zone.elapsed_step_seconds.value != 0.0
         ):
             return self._unknown_command(
                 request,
@@ -299,27 +275,24 @@ class FactorySimulator(DeviceInterface):
         return self._confirmed_command(
             request,
             snapshot,
-            (
-                f"Program written and verified "
-                f"for zone {zone.zone_id}"
-            ),
+            f"Program written and verified for zone {zone.zone_id}",
         )
+
+    # =========================================================
+    # Operating commands
+    # =========================================================
 
     def _heating(
         self,
         request: CommandRequest,
     ) -> CommandResult:
-        """Start or resume a configured zone program."""
 
         zone = self._zones[request.zone_id]
 
         if zone.program is None:
             return self._reject_command(
                 request,
-                (
-                    f"No program configured "
-                    f"for zone {zone.zone_id}"
-                ),
+                f"No program configured for zone {zone.zone_id}",
             )
 
         if zone.mode not in (
@@ -341,20 +314,19 @@ class FactorySimulator(DeviceInterface):
                 "Current program step is invalid",
             )
 
-        # Repeated HEATING does not restart the program.
         if zone.mode is FactoryMode.HEATING:
             return self._confirm_zone_state(
                 request,
                 zone,
             )
 
-        # Calculate the programmed setpoint at the
-        # current execution position.
+        if zone.mode is FactoryMode.STOPPED:
+            zone.initial_temperature_reached = False
+
         zone.target_temperature = (
             self._get_programmed_temperature(zone)
         )
 
-        # Preserve the current step and elapsed time.
         zone.mode = FactoryMode.HEATING
 
         return self._confirm_zone_state(
@@ -366,12 +338,10 @@ class FactorySimulator(DeviceInterface):
         self,
         request: CommandRequest,
     ) -> CommandResult:
-        """Pause program progression and hold temperature."""
 
         zone = self._zones[request.zone_id]
 
         if zone.mode is FactoryMode.HOLD:
-            # Preserve the previously captured setpoint.
             return self._confirm_zone_state(
                 request,
                 zone,
@@ -380,20 +350,13 @@ class FactorySimulator(DeviceInterface):
         if zone.mode is not FactoryMode.HEATING:
             return self._reject_command(
                 request,
-                (
-                    f"Zone {zone.zone_id} must be HEATING "
-                    "before entering HOLD"
-                ),
+                f"Zone {zone.zone_id} must be HEATING "
+                "before entering HOLD",
             )
 
-        # Capture the current measured temperature.
-        zone.target_temperature = (
-            zone.measured_temperature
-        )
+        zone.target_temperature = zone.measured_temperature
 
         zone.mode = FactoryMode.HOLD
-
-        # Current step and elapsed time are preserved.
 
         return self._confirm_zone_state(
             request,
@@ -404,7 +367,6 @@ class FactorySimulator(DeviceInterface):
         self,
         request: CommandRequest,
     ) -> CommandResult:
-        """Stop program execution and reset its position."""
 
         zone = self._zones[request.zone_id]
 
@@ -413,28 +375,387 @@ class FactorySimulator(DeviceInterface):
         zone.current_step = DEFAULT_STEP_NUMBER
         zone.elapsed_step_seconds = 0.0
 
-        # Represent the inactive simulator setpoint.
-        # STOPPED must not maintain this temperature.
         zone.target_temperature = DEFAULT_TEMPERATURE
 
-        # Preserve the measured temperature and program.
+        zone.initial_temperature_reached = False
 
         return self._confirm_zone_state(
             request,
             zone,
         )
 
+    # =========================================================
+    # Simulation time
+    # =========================================================
+
+    def update(self, elapsed_seconds: float) -> None:
+        """
+        Advance the simulated device by the specified time.
+
+        Simulation time is independent of wall-clock time and
+        communication connection status.
+        """
+
+        elapsed_seconds = self._validate_elapsed_seconds(
+            elapsed_seconds
+        )
+
+        if elapsed_seconds == 0.0:
+            return
+
+        for zone in self._zones.values():
+            self._update_zone(
+                zone,
+                elapsed_seconds,
+            )
+
+    @staticmethod
+    def _validate_elapsed_seconds(
+        elapsed_seconds: float,
+    ) -> float:
+        """Validate and normalize simulation time."""
+
+        if type(elapsed_seconds) not in (int, float):
+            raise ValueError(
+                "Elapsed seconds must be a number"
+            )
+
+        try:
+            elapsed_seconds = float(elapsed_seconds)
+
+        except (OverflowError, ValueError):
+            raise ValueError(
+                "Elapsed seconds must be finite"
+            ) from None
+
+        if not math.isfinite(elapsed_seconds):
+            raise ValueError(
+                "Elapsed seconds must be finite"
+            )
+
+        if elapsed_seconds < 0.0:
+            raise ValueError(
+                "Elapsed seconds cannot be negative"
+            )
+
+        return elapsed_seconds
+
+    def _update_zone(
+        self,
+        zone: _SimulatedZone,
+        elapsed_seconds: float,
+    ) -> None:
+        """Advance one zone independently."""
+
+        if zone.mode is FactoryMode.STOPPED:
+            self._update_stopped_zone(
+                zone,
+                elapsed_seconds,
+            )
+
+        elif zone.mode is FactoryMode.HOLD:
+            self._update_hold_zone(
+                zone,
+                elapsed_seconds,
+            )
+
+        elif zone.mode is FactoryMode.HEATING:
+            self._update_heating_zone(
+                zone,
+                elapsed_seconds,
+            )
+
+    # =========================================================
+    # Thermal simulation by operating mode
+    # =========================================================
+
+    def _update_stopped_zone(
+        self,
+        zone: _SimulatedZone,
+        elapsed_seconds: float,
+    ) -> None:
+        """Simulate passive cooling with the heater disabled."""
+
+        zone.measured_temperature = self._passive_temperature(
+            current_temperature=zone.measured_temperature,
+            elapsed_seconds=elapsed_seconds,
+            time_constant=zone.cooling_time_constant,
+        )
+
+    def _update_hold_zone(
+        self,
+        zone: _SimulatedZone,
+        elapsed_seconds: float,
+    ) -> None:
+        """
+        Maintain the captured HOLD temperature.
+
+        Program time and initial preparation state remain frozen.
+        """
+
+        self._move_towards_target(
+            zone,
+            zone.target_temperature,
+            elapsed_seconds,
+        )
+
+    def _update_heating_zone(
+        self,
+        zone: _SimulatedZone,
+        elapsed_seconds: float,
+    ) -> None:
+        """Advance initial preparation or program execution."""
+
+        if zone.program is None:
+            return
+
+        if not (
+            1 <= zone.current_step
+            <= len(zone.program.transitions)
+        ):
+            return
+
+        remaining_seconds = elapsed_seconds
+
+        if not zone.initial_temperature_reached:
+
+            remaining_seconds = (
+                self._prepare_initial_temperature(
+                    zone,
+                    remaining_seconds,
+                )
+            )
+
+            if not zone.initial_temperature_reached:
+                return
+
+        if remaining_seconds <= 0.0:
+            return
+
+        self._advance_program_step(
+            zone,
+            remaining_seconds,
+        )
+
+    # =========================================================
+    # Initial temperature preparation
+    # =========================================================
+
+    def _prepare_initial_temperature(
+        self,
+        zone: _SimulatedZone,
+        elapsed_seconds: float,
+    ) -> float:
+        """
+        Reach the configured initial temperature.
+
+        The program timer does not advance during preparation.
+
+        Returns the unused simulation time after preparation.
+        """
+
+        transition = zone.program.transitions[
+            zone.current_step - 1
+        ]
+
+        initial_temperature = (
+            transition.start_point.temperature
+        )
+
+        zone.target_temperature = initial_temperature
+
+        current_temperature = zone.measured_temperature
+
+        # A temperature below ambient cannot be reached
+        # using the simulated heater and passive cooling.
+        if initial_temperature < AMBIENT_TEMPERATURE:
+
+            zone.measured_temperature = (
+                self._passive_temperature(
+                    current_temperature,
+                    elapsed_seconds,
+                    zone.cooling_time_constant,
+                )
+            )
+
+            return 0.0
+
+        # Initial temperature is already available.
+        if current_temperature == initial_temperature:
+
+            zone.initial_temperature_reached = True
+
+            return elapsed_seconds
+
+        # Initial preparation requires heating.
+        if current_temperature < initial_temperature:
+
+            required_seconds = (
+                initial_temperature - current_temperature
+            ) / zone.heating_rate
+
+            if elapsed_seconds < required_seconds:
+
+                zone.measured_temperature = min(
+                    initial_temperature,
+                    current_temperature
+                    + zone.heating_rate * elapsed_seconds,
+                )
+
+                return 0.0
+
+            zone.measured_temperature = initial_temperature
+
+            zone.initial_temperature_reached = True
+
+            return max(
+                0.0,
+                elapsed_seconds - required_seconds,
+            )
+
+        # Initial preparation requires passive cooling.
+        # Ambient temperature is approached asymptotically.
+        # A small tolerance is used when the target is ambient.
+        cooling_threshold = initial_temperature
+
+        if initial_temperature == AMBIENT_TEMPERATURE:
+
+            cooling_threshold = (
+                AMBIENT_TEMPERATURE
+                + TEMPERATURE_TOLERANCE
+            )
+
+        if current_temperature <= cooling_threshold:
+
+            zone.initial_temperature_reached = True
+
+            return elapsed_seconds
+
+        required_seconds = (
+            zone.cooling_time_constant
+            * (
+                math.log(
+                    current_temperature
+                    - AMBIENT_TEMPERATURE
+                )
+                - math.log(
+                    cooling_threshold
+                    - AMBIENT_TEMPERATURE
+                )
+            )
+        )
+
+        if elapsed_seconds < required_seconds:
+
+            zone.measured_temperature = (
+                self._passive_temperature(
+                    current_temperature,
+                    elapsed_seconds,
+                    zone.cooling_time_constant,
+                )
+            )
+
+            return 0.0
+
+        zone.measured_temperature = cooling_threshold
+
+        zone.initial_temperature_reached = True
+
+        return max(
+            0.0,
+            elapsed_seconds - required_seconds,
+        )
+
+    # =========================================================
+    # Program step simulation
+    # =========================================================
+
+    def _advance_program_step(
+        self,
+        zone: _SimulatedZone,
+        elapsed_seconds: float,
+    ) -> None:
+        """
+        Advance the current step without changing step number.
+
+        Automatic step transitions will be implemented later.
+        """
+
+        transition = zone.program.transitions[
+            zone.current_step - 1
+        ]
+
+        duration_seconds = (
+            transition.duration_minutes * 60.0
+        )
+
+        remaining_step_seconds = max(
+            0.0,
+            duration_seconds - zone.elapsed_step_seconds,
+        )
+
+        active_seconds = min(
+            elapsed_seconds,
+            remaining_step_seconds,
+        )
+
+        zone.elapsed_step_seconds = min(
+            duration_seconds,
+            zone.elapsed_step_seconds + active_seconds,
+        )
+
+        zone.target_temperature = (
+            self._get_programmed_temperature(zone)
+        )
+
+        start_temperature = (
+            transition.start_point.temperature
+        )
+
+        end_temperature = (
+            transition.end_point.temperature
+        )
+
+        # Descending transitions use passive cooling only.
+        if end_temperature < start_temperature:
+
+            zone.measured_temperature = (
+                self._passive_temperature(
+                    zone.measured_temperature,
+                    elapsed_seconds,
+                    zone.cooling_time_constant,
+                )
+            )
+
+            return
+
+        # Heating and maintenance transitions follow
+        # the programmed setpoint.
+        self._move_towards_target(
+            zone,
+            zone.target_temperature,
+            active_seconds,
+        )
+
+        # Until automatic transitions are implemented,
+        # maintain the endpoint after the step timer expires.
+        remaining_seconds = (
+            elapsed_seconds - active_seconds
+        )
+
+        if remaining_seconds > 0.0:
+
+            self._move_towards_target(
+                zone,
+                zone.target_temperature,
+                remaining_seconds,
+            )
+
     @staticmethod
     def _get_programmed_temperature(
         zone: _SimulatedZone,
     ) -> float:
-        """Calculate the nominal program setpoint.
-
-        The setpoint is interpolated between the current
-        transition's starting and ending temperatures.
-
-        This does not simulate physical heating or cooling.
-        """
+        """Calculate the nominal temperature of the current step."""
 
         program = zone.program
 
@@ -455,8 +776,7 @@ class FactorySimulator(DeviceInterface):
             1.0,
             max(
                 0.0,
-                zone.elapsed_step_seconds
-                / duration_seconds,
+                zone.elapsed_step_seconds / duration_seconds,
             ),
         )
 
@@ -470,30 +790,102 @@ class FactorySimulator(DeviceInterface):
 
         return (
             start_temperature
-            + (
-                end_temperature - start_temperature
-            ) * progress
+            + (end_temperature - start_temperature)
+            * progress
         )
+
+    # =========================================================
+    # Thermal model
+    # =========================================================
+
+    def _move_towards_target(
+        self,
+        zone: _SimulatedZone,
+        target_temperature: float,
+        elapsed_seconds: float,
+    ) -> None:
+        """
+        Approach a target using bounded heating or passive cooling.
+
+        No active cooling is simulated.
+        """
+
+        if elapsed_seconds <= 0.0:
+            return
+
+        current_temperature = zone.measured_temperature
+
+        effective_target = max(
+            AMBIENT_TEMPERATURE,
+            target_temperature,
+        )
+
+        if current_temperature < effective_target:
+
+            temperature_increase = (
+                zone.heating_rate * elapsed_seconds
+            )
+
+            zone.measured_temperature = min(
+                effective_target,
+                current_temperature + temperature_increase,
+            )
+
+        elif current_temperature > effective_target:
+
+            cooled_temperature = (
+                self._passive_temperature(
+                    current_temperature,
+                    elapsed_seconds,
+                    zone.cooling_time_constant,
+                )
+            )
+
+            zone.measured_temperature = max(
+                effective_target,
+                cooled_temperature,
+            )
+
+    @staticmethod
+    def _passive_temperature(
+        current_temperature: float,
+        elapsed_seconds: float,
+        time_constant: float,
+    ) -> float:
+        """
+        Calculate temperature using Newton's law of cooling.
+
+        T(t) = Ta + (T0 - Ta) * exp(-t / tau)
+        """
+
+        return (
+            AMBIENT_TEMPERATURE
+            + (
+                current_temperature
+                - AMBIENT_TEMPERATURE
+            )
+            * math.exp(
+                -elapsed_seconds / time_constant
+            )
+        )
+
+    # =========================================================
+    # Command confirmation
+    # =========================================================
 
     def _confirm_zone_state(
         self,
         request: CommandRequest,
         zone: _SimulatedZone,
     ) -> CommandResult:
-        """Verify an operating command using a snapshot."""
+        """Verify the zone state using a fresh device snapshot."""
 
         expected_state = {
             "mode": zone.mode,
             "current_step": zone.current_step,
-            "elapsed_step_seconds": (
-                zone.elapsed_step_seconds
-            ),
-            "target_temperature": (
-                zone.target_temperature
-            ),
-            "measured_temperature": (
-                zone.measured_temperature
-            ),
+            "elapsed_step_seconds": zone.elapsed_step_seconds,
+            "target_temperature": zone.target_temperature,
+            "measured_temperature": zone.measured_temperature,
         }
 
         try:
@@ -505,13 +897,10 @@ class FactorySimulator(DeviceInterface):
                 "Operating command could not be verified",
             )
 
-        confirmed_zone = snapshot.get_zone(
-            zone.zone_id
-        )
+        confirmed_zone = snapshot.get_zone(zone.zone_id)
 
-        for field_name, expected_value in (
-            expected_state.items()
-        ):
+        for field_name, expected_value in expected_state.items():
+
             observation = getattr(
                 confirmed_zone,
                 field_name,
@@ -523,19 +912,14 @@ class FactorySimulator(DeviceInterface):
             ):
                 return self._unknown_command(
                     request,
-                    (
-                        "Snapshot does not confirm "
-                        f"{field_name}"
-                    ),
+                    f"Snapshot does not confirm {field_name}",
                 )
 
         return self._confirmed_command(
             request,
             snapshot,
-            (
-                f"Command {request.command_type.value} "
-                f"confirmed for zone {zone.zone_id}"
-            ),
+            f"Command {request.command_type.value} "
+            f"confirmed for zone {zone.zone_id}",
         )
 
     @staticmethod
@@ -544,7 +928,6 @@ class FactorySimulator(DeviceInterface):
         snapshot: DeviceSnapshot,
         message: str,
     ) -> CommandResult:
-        """Return a confirmed command result."""
 
         return CommandResult(
             request=request,
@@ -554,9 +937,7 @@ class FactorySimulator(DeviceInterface):
                 request.requested_at,
             ),
             message=message,
-            confirmation_snapshot_id=(
-                snapshot.snapshot_id
-            ),
+            confirmation_snapshot_id=snapshot.snapshot_id,
         )
 
     @staticmethod
@@ -564,7 +945,6 @@ class FactorySimulator(DeviceInterface):
         request: CommandRequest,
         message: str,
     ) -> CommandResult:
-        """Return a rejected command result."""
 
         return CommandResult(
             request=request,
@@ -581,7 +961,6 @@ class FactorySimulator(DeviceInterface):
         request: CommandRequest,
         message: str,
     ) -> CommandResult:
-        """Represent an unverified command outcome."""
 
         return CommandResult(
             request=request,
@@ -593,20 +972,20 @@ class FactorySimulator(DeviceInterface):
             message=message,
         )
 
-    def _require_connection(self) -> None:
-        """Require an active simulated connection."""
+    # =========================================================
+    # Validation
+    # =========================================================
 
-        if (
-            self._connection_status
-            is not ConnectionStatus.CONNECTED
-        ):
+    def _require_connection(self) -> None:
+
+        if self._connection_status is not ConnectionStatus.CONNECTED:
+
             raise ConnectionError(
                 "Simulator is disconnected"
             )
 
     @staticmethod
     def _validate_zone_id(zone_id: int) -> None:
-        """Validate a zone identifier."""
 
         if (
             type(zone_id) is not int
@@ -616,12 +995,15 @@ class FactorySimulator(DeviceInterface):
                 "Zone ID must be 1, 2, or 3"
             )
 
+    # =========================================================
+    # Observation and snapshot creation
+    # =========================================================
+
     @staticmethod
     def _valid_observation(
         value: T,
         observed_at: datetime,
     ) -> Observation[T]:
-        """Create a valid simulator observation."""
 
         return Observation(
             value=value,
@@ -631,7 +1013,6 @@ class FactorySimulator(DeviceInterface):
 
     @staticmethod
     def _unavailable_observation() -> Observation:
-        """Represent an unavailable observation."""
 
         return Observation(
             value=None,
@@ -644,13 +1025,13 @@ class FactorySimulator(DeviceInterface):
         zone: _SimulatedZone,
         observed_at: datetime,
     ) -> ZoneSnapshot:
-        """Convert internal zone state into a snapshot."""
 
         if zone.program is None:
-            program_id = (
-                self._unavailable_observation()
-            )
+
+            program_id = self._unavailable_observation()
+
         else:
+
             program_id = self._valid_observation(
                 zone.program.program_id,
                 observed_at,
@@ -659,32 +1040,24 @@ class FactorySimulator(DeviceInterface):
         return ZoneSnapshot(
             zone_id=zone.zone_id,
 
-            measured_temperature=(
-                self._valid_observation(
-                    zone.measured_temperature,
-                    observed_at,
-                )
+            measured_temperature=self._valid_observation(
+                zone.measured_temperature,
+                observed_at,
             ),
 
-            target_temperature=(
-                self._valid_observation(
-                    zone.target_temperature,
-                    observed_at,
-                )
+            target_temperature=self._valid_observation(
+                zone.target_temperature,
+                observed_at,
             ),
 
-            current_step=(
-                self._valid_observation(
-                    zone.current_step,
-                    observed_at,
-                )
+            current_step=self._valid_observation(
+                zone.current_step,
+                observed_at,
             ),
 
-            elapsed_step_seconds=(
-                self._valid_observation(
-                    zone.elapsed_step_seconds,
-                    observed_at,
-                )
+            elapsed_step_seconds=self._valid_observation(
+                zone.elapsed_step_seconds,
+                observed_at,
             ),
 
             mode=self._valid_observation(
