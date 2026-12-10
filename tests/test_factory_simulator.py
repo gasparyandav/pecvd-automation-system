@@ -56,21 +56,19 @@ class TestFactorySimulatorInitialization(
             DeviceCapabilities,
         )
 
-        self.assertTrue(
-            capabilities.can_read_pressure
-        )
-
-        self.assertTrue(
-            capabilities.can_read_faults
-        )
-
-        self.assertTrue(
-            capabilities.can_read_program
-        )
-
-        self.assertTrue(
-            capabilities.can_write_program
-        )
+        for name in (
+            "can_read_pressure",
+            "can_read_faults",
+            "can_read_program",
+            "can_write_program",
+            "can_heat",
+            "can_hold",
+            "can_stop",
+        ):
+            with self.subTest(capability=name):
+                self.assertTrue(
+                    getattr(capabilities, name)
+                )
 
     def test_unimplemented_capabilities_are_disabled(self):
         capabilities = (
@@ -78,9 +76,6 @@ class TestFactorySimulatorInitialization(
         )
 
         for name in (
-            "can_heat",
-            "can_hold",
-            "can_stop",
             "can_select_step",
             "can_global_control",
         ):

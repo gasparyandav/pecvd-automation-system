@@ -50,13 +50,11 @@ class _SimulatedZone:
     zone_id: int
 
     measured_temperature: float = DEFAULT_TEMPERATURE
-
     target_temperature: float = DEFAULT_TEMPERATURE
 
     mode: FactoryMode = FactoryMode.STOPPED
 
     current_step: int = DEFAULT_STEP_NUMBER
-
     elapsed_step_seconds: float = 0.0
 
     program: FactoryProgram | None = None
@@ -67,16 +65,17 @@ class _SimulatedZone:
 class FactorySimulator(DeviceInterface):
     """Simulate the factory-level PECVD device.
 
-    The simulator implements the common device interface
-    without communicating with physical equipment.
-
     Supported functionality:
 
     - Connection management.
-    - Device snapshots.
+    - Immutable device snapshots.
     - Independent zone programs.
     - Program reading and writing.
-    - Program write confirmation.
+    - Heating, Hold, and Stop commands.
+    - Command confirmation.
+
+    Thermal dynamics and automatic step progression
+    are not implemented yet.
     """
 
     def __init__(self) -> None:
@@ -86,9 +85,7 @@ class FactorySimulator(DeviceInterface):
         )
 
         self._zones = {
-            zone_id: _SimulatedZone(
-                zone_id=zone_id,
-            )
+            zone_id: _SimulatedZone(zone_id=zone_id)
             for zone_id in VALID_ZONE_IDS
         }
 
@@ -97,9 +94,9 @@ class FactorySimulator(DeviceInterface):
         self._capabilities = DeviceCapabilities(
             can_read_program=True,
             can_write_program=True,
-            can_heat=False,
-            can_hold=False,
-            can_stop=False,
+            can_heat=True,
+            can_hold=True,
+            can_stop=True,
             can_select_step=False,
             can_global_control=False,
             can_read_pressure=True,
@@ -115,8 +112,7 @@ class FactorySimulator(DeviceInterface):
     def connect(self) -> None:
         """Establish a simulated connection.
 
-        Connecting does not change zone operating modes
-        or start heating.
+        Connecting does not start or resume a program.
         """
 
         self._connection_status = (
@@ -126,8 +122,8 @@ class FactorySimulator(DeviceInterface):
     def disconnect(self) -> None:
         """Close the simulated connection.
 
-        Disconnecting does not reset zone state,
-        remove programs, or change operating modes.
+        Disconnecting does not stop zone operation
+        or remove configured programs.
         """
 
         self._connection_status = (
@@ -140,7 +136,7 @@ class FactorySimulator(DeviceInterface):
         return self._capabilities
 
     def read_snapshot(self) -> DeviceSnapshot:
-        """Return an immutable snapshot of the device."""
+        """Return an immutable device snapshot."""
 
         self._require_connection()
 
@@ -170,18 +166,9 @@ class FactorySimulator(DeviceInterface):
         self,
         zone_id: int,
     ) -> FactoryProgram:
-        """Read the configured program of a zone.
-
-        Reading a program does not modify the zone.
-
-        Raises:
-            ValueError: Invalid zone ID.
-            ConnectionError: Simulator is disconnected.
-            LookupError: No program is configured.
-        """
+        """Read the configured program of a zone."""
 
         self._validate_zone_id(zone_id)
-
         self._require_connection()
 
         program = self._zones[zone_id].program
@@ -216,6 +203,15 @@ class FactorySimulator(DeviceInterface):
         if request.command_type is CommandType.WRITE_PROGRAM:
             return self._write_program(request)
 
+        if request.command_type is CommandType.HEATING:
+            return self._heating(request)
+
+        if request.command_type is CommandType.HOLD:
+            return self._hold(request)
+
+        if request.command_type is CommandType.STOP:
+            return self._stop(request)
+
         return self._reject_command(
             request,
             (
@@ -228,16 +224,9 @@ class FactorySimulator(DeviceInterface):
         self,
         request: CommandRequest,
     ) -> CommandResult:
-        """Store and verify a factory program.
-
-        Program writing is permitted only when the
-        destination zone is in STOPPED mode.
-
-        Writing a program does not start heating.
-        """
+        """Store and verify a factory program."""
 
         zone = self._zones[request.zone_id]
-
         program = request.program
 
         if not isinstance(program, FactoryProgram):
@@ -261,14 +250,10 @@ class FactorySimulator(DeviceInterface):
                 ),
             )
 
-        # Store the immutable program.
         zone.program = program
-
-        # Reset program execution position.
         zone.current_step = DEFAULT_STEP_NUMBER
         zone.elapsed_step_seconds = 0.0
 
-        # Verify the stored program.
         try:
             stored_program = self.read_program(
                 zone.zone_id
@@ -280,7 +265,6 @@ class FactorySimulator(DeviceInterface):
                     "Stored program does not match request",
                 )
 
-            # Capture confirmation evidence.
             snapshot = self.read_snapshot()
 
         except (ConnectionError, LookupError):
@@ -312,6 +296,256 @@ class FactorySimulator(DeviceInterface):
                 "Snapshot does not confirm program state",
             )
 
+        return self._confirmed_command(
+            request,
+            snapshot,
+            (
+                f"Program written and verified "
+                f"for zone {zone.zone_id}"
+            ),
+        )
+
+    def _heating(
+        self,
+        request: CommandRequest,
+    ) -> CommandResult:
+        """Start or resume a configured zone program."""
+
+        zone = self._zones[request.zone_id]
+
+        if zone.program is None:
+            return self._reject_command(
+                request,
+                (
+                    f"No program configured "
+                    f"for zone {zone.zone_id}"
+                ),
+            )
+
+        if zone.mode not in (
+            FactoryMode.STOPPED,
+            FactoryMode.HEATING,
+            FactoryMode.HOLD,
+        ):
+            return self._reject_command(
+                request,
+                "Zone operating mode is unknown",
+            )
+
+        if not (
+            1 <= zone.current_step
+            <= len(zone.program.transitions)
+        ):
+            return self._reject_command(
+                request,
+                "Current program step is invalid",
+            )
+
+        # Repeated HEATING does not restart the program.
+        if zone.mode is FactoryMode.HEATING:
+            return self._confirm_zone_state(
+                request,
+                zone,
+            )
+
+        # Calculate the programmed setpoint at the
+        # current execution position.
+        zone.target_temperature = (
+            self._get_programmed_temperature(zone)
+        )
+
+        # Preserve the current step and elapsed time.
+        zone.mode = FactoryMode.HEATING
+
+        return self._confirm_zone_state(
+            request,
+            zone,
+        )
+
+    def _hold(
+        self,
+        request: CommandRequest,
+    ) -> CommandResult:
+        """Pause program progression and hold temperature."""
+
+        zone = self._zones[request.zone_id]
+
+        if zone.mode is FactoryMode.HOLD:
+            # Preserve the previously captured setpoint.
+            return self._confirm_zone_state(
+                request,
+                zone,
+            )
+
+        if zone.mode is not FactoryMode.HEATING:
+            return self._reject_command(
+                request,
+                (
+                    f"Zone {zone.zone_id} must be HEATING "
+                    "before entering HOLD"
+                ),
+            )
+
+        # Capture the current measured temperature.
+        zone.target_temperature = (
+            zone.measured_temperature
+        )
+
+        zone.mode = FactoryMode.HOLD
+
+        # Current step and elapsed time are preserved.
+
+        return self._confirm_zone_state(
+            request,
+            zone,
+        )
+
+    def _stop(
+        self,
+        request: CommandRequest,
+    ) -> CommandResult:
+        """Stop program execution and reset its position."""
+
+        zone = self._zones[request.zone_id]
+
+        zone.mode = FactoryMode.STOPPED
+
+        zone.current_step = DEFAULT_STEP_NUMBER
+        zone.elapsed_step_seconds = 0.0
+
+        # Represent the inactive simulator setpoint.
+        # STOPPED must not maintain this temperature.
+        zone.target_temperature = DEFAULT_TEMPERATURE
+
+        # Preserve the measured temperature and program.
+
+        return self._confirm_zone_state(
+            request,
+            zone,
+        )
+
+    @staticmethod
+    def _get_programmed_temperature(
+        zone: _SimulatedZone,
+    ) -> float:
+        """Calculate the nominal program setpoint.
+
+        The setpoint is interpolated between the current
+        transition's starting and ending temperatures.
+
+        This does not simulate physical heating or cooling.
+        """
+
+        program = zone.program
+
+        if program is None:
+            raise LookupError(
+                "No program configured"
+            )
+
+        transition = program.transitions[
+            zone.current_step - 1
+        ]
+
+        duration_seconds = (
+            transition.duration_minutes * 60.0
+        )
+
+        progress = min(
+            1.0,
+            max(
+                0.0,
+                zone.elapsed_step_seconds
+                / duration_seconds,
+            ),
+        )
+
+        start_temperature = (
+            transition.start_point.temperature
+        )
+
+        end_temperature = (
+            transition.end_point.temperature
+        )
+
+        return (
+            start_temperature
+            + (
+                end_temperature - start_temperature
+            ) * progress
+        )
+
+    def _confirm_zone_state(
+        self,
+        request: CommandRequest,
+        zone: _SimulatedZone,
+    ) -> CommandResult:
+        """Verify an operating command using a snapshot."""
+
+        expected_state = {
+            "mode": zone.mode,
+            "current_step": zone.current_step,
+            "elapsed_step_seconds": (
+                zone.elapsed_step_seconds
+            ),
+            "target_temperature": (
+                zone.target_temperature
+            ),
+            "measured_temperature": (
+                zone.measured_temperature
+            ),
+        }
+
+        try:
+            snapshot = self.read_snapshot()
+
+        except ConnectionError:
+            return self._unknown_command(
+                request,
+                "Operating command could not be verified",
+            )
+
+        confirmed_zone = snapshot.get_zone(
+            zone.zone_id
+        )
+
+        for field_name, expected_value in (
+            expected_state.items()
+        ):
+            observation = getattr(
+                confirmed_zone,
+                field_name,
+            )
+
+            if (
+                not observation.is_valid
+                or observation.value != expected_value
+            ):
+                return self._unknown_command(
+                    request,
+                    (
+                        "Snapshot does not confirm "
+                        f"{field_name}"
+                    ),
+                )
+
+        return self._confirmed_command(
+            request,
+            snapshot,
+            (
+                f"Command {request.command_type.value} "
+                f"confirmed for zone {zone.zone_id}"
+            ),
+        )
+
+    @staticmethod
+    def _confirmed_command(
+        request: CommandRequest,
+        snapshot: DeviceSnapshot,
+        message: str,
+    ) -> CommandResult:
+        """Return a confirmed command result."""
+
         return CommandResult(
             request=request,
             status=CommandStatus.CONFIRMED,
@@ -319,10 +553,7 @@ class FactorySimulator(DeviceInterface):
                 snapshot.observed_at,
                 request.requested_at,
             ),
-            message=(
-                f"Program written and verified "
-                f"for zone {zone.zone_id}"
-            ),
+            message=message,
             confirmation_snapshot_id=(
                 snapshot.snapshot_id
             ),

@@ -110,9 +110,6 @@ class TestFactorySimulatorProgramCapabilities(
         )
 
         for name in (
-            "can_heat",
-            "can_hold",
-            "can_stop",
             "can_select_step",
             "can_global_control",
         ):
@@ -603,40 +600,38 @@ class TestFactorySimulatorProgramRejection(
         )
 
     def test_unsupported_commands_are_rejected(self):
-        for command_type in (
-            CommandType.HEATING,
-            CommandType.HOLD,
-            CommandType.STOP,
-            CommandType.SELECT_STEP,
-        ):
-            with self.subTest(command=command_type):
+        program = create_program()
 
-                request = CommandRequest(
-                    command_id=str(uuid4()),
-                    command_type=command_type,
-                    source=CommandSource.MANUAL,
-                    zone_id=1,
-                    requested_at=datetime.now(
-                        timezone.utc
-                    ),
-                    step_number=(
-                        1
-                        if command_type
-                        is CommandType.SELECT_STEP
-                        else None
-                    ),
-                )
+        self.simulator.execute_command(
+            create_write_request(program)
+        )
 
-                result = (
-                    self.simulator.execute_command(
-                        request
-                    )
-                )
+        request = CommandRequest(
+            command_id=str(uuid4()),
+            command_type=CommandType.SELECT_STEP,
+            source=CommandSource.MANUAL,
+            zone_id=1,
+            requested_at=datetime.now(timezone.utc),
+            step_number=1,
+        )
 
-                self.assertEqual(
-                    result.status,
-                    CommandStatus.REJECTED,
-                )
+        result = self.simulator.execute_command(
+            request
+        )
+
+        self.assertEqual(
+            result.status,
+            CommandStatus.REJECTED,
+        )
+
+        self.assertIsNone(
+            result.confirmation_snapshot_id
+        )
+
+        self.assertEqual(
+            self.simulator.read_program(1),
+            program,
+        )
 
     def test_invalid_request_is_rejected(self):
         for request in (None, "command", 123, {}):
